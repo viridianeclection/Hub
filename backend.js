@@ -1,0 +1,128 @@
+/* Connects the Hub page to Supabase: sign-in, records, live updates and files. */
+(() => {
+  const C = window.HUB_CONFIG, sb = supabase.createClient(C.url, C.key), $ = id => document.getElementById(id);
+  let me = null, roster = [], started = false;
+
+  /* ---------- Records: one local copy, kept live ---------- */
+  const store = new Map();            // kind -> Map(id -> data)
+  const subs = new Map();             // kind -> Set(listener)
+  let live = false;
+  const of = k => store.get(k) || store.set(k, new Map()).get(k);
+  const copy = x => (x === undefined ? x : JSON.parse(JSON.stringify(x)));
+  const fail = e => { const s = String((e && e.code) || ""); const o = new Error((e && e.message) || "Request failed");
+    o.code = s === "42501" || s === "PGRST301" ? "permission_denied" : s === "P0002" ? "not_found" : /fetch|network/i.test(o.message) ? "unavailable" : "unknown"; return o; };
+  const ok = r => { if (r.error) throw fail(r.error); return r.data; };
+  function view(kind, id, d) { d = copy(d);
+    // Each person on the team list signs in with their own account
+    if (kind === "meta" && id === "team" && Array.isArray(d.members)) d.members.forEach(m => { m.userId = "team:" + m.key; });
+    if (kind === "thumbsheets" && typeof d.url === "string" && d.url.startsWith("/_blob/")) d.url = "." + d.url;
+    return d; }
+  const docSnap = (kind, id, d) => ({ id, exists: d !== undefined, data: () => view(kind, id, d) });
+  function tell(kind) { for (const f of subs.get(kind) || []) f(); }
+  function put(r) { of(r.kind).set(r.id, r.data); tell(r.kind); }
+  function drop(kind, id) { if (of(kind).delete(id)) tell(kind); }
+  let loading = null, dirty = new Set(), gone = new Set();
+  function loadAll() { return loading || (loading = (async () => {
+    dirty = new Set(); gone = new Set(); const rows = [];
+    for (let from = 0; ; from += 1000) {
+      const part = ok(await sb.from("hub_docs").select("kind,id,data").order("kind").order("id").range(from, from + 999));
+      rows.push(...part); if (part.length < 1000) break; }
+    const next = new Map();
+    for (const r of rows) { if (!next.has(r.kind)) next.set(r.kind, new Map()); next.get(r.kind).set(r.id, r.data); }
+    // Keep anything that changed while this was loading
+    for (const key of dirty) { const [k, i] = JSON.parse(key); const cur = of(k).get(i);
+      if (gone.has(key) || cur === undefined) { if (next.has(k)) next.get(k).delete(i); }
+      else { if (!next.has(k)) next.set(k, new Map()); next.get(k).set(i, cur); } }
+    const kinds = new Set([...store.keys(), ...next.keys(), ...subs.keys()]);
+    const changed = [...kinds].filter(k => !live || JSON.stringify([...of(k)].sort()) !== JSON.stringify([...(next.get(k) || new Map())].sort()));
+    for (const k of kinds) store.set(k, next.get(k) || new Map());
+    live = true; changed.forEach(tell);
+  })().finally(() => { loading = null; })); }
+  const mark = (k, i, g) => { const key = JSON.stringify([k, i]); dirty.add(key); g ? gone.add(key) : gone.delete(key); };
+  function listen() {
+    sb.channel("hub").on("postgres_changes", { event: "*", schema: "public", table: "hub_docs" }, async p => {
+      if (p.eventType === "DELETE") { mark(p.old.kind, p.old.id, true); return drop(p.old.kind, p.old.id); }
+      let r = p.new; if (!r || !r.kind) return;
+      if (r.data === undefined || r.data === null) { const g = await sb.from("hub_docs").select("kind,id,data").eq("kind", r.kind).eq("id", r.id).maybeSingle(); if (!g.data) return; r = g.data; }
+      mark(r.kind, r.id); put(r);
+    }).subscribe(s => { if (s === "SUBSCRIBED") loadAll().catch(() => {}); });
+    let last = Date.now();
+    document.addEventListener("visibilitychange", () => { if (!document.hidden && Date.now() - last > 60000) { last = Date.now(); loadAll().catch(() => {}); } });
+  }
+  const newId = () => { const a = "abcdefghijklmnopqrstuvwxyz0123456789"; return [...crypto.getRandomValues(new Uint8Array(20))].map(b => a[b % 36]).join(""); };
+  function docRef(kind, id = newId()) { return { id, path: kind + "/" + id,
+    async get() { return docSnap(kind, id, of(kind).get(id)); },
+    async set(d) { const r = ok(await sb.from("hub_docs").upsert({ kind, id, data: copy(d) }, { onConflict: "kind,id" }).select("kind,id,data").single()); mark(kind, id); put(r); },
+    async update(d) { const r = ok(await sb.rpc("hub_patch", { p_kind: kind, p_id: id, p_data: copy(d) })); mark(kind, id); put(r[0]); },
+    async delete() { ok(await sb.from("hub_docs").delete().eq("kind", kind).eq("id", id)); mark(kind, id, true); drop(kind, id); } }; }
+  function query(kind, sort) { return {
+    orderBy: (f, dir) => query(kind, [f, dir === "desc" ? -1 : 1]),
+    onSnapshot(cb) {
+      const run = () => { let a = [...of(kind)].map(([i, d]) => docSnap(kind, i, d));
+        if (sort) a.sort((x, y) => { const p = x.data()[sort[0]], q = y.data()[sort[0]]; return (p < q ? -1 : p > q ? 1 : 0) * sort[1]; });
+        cb({ docs: a, empty: !a.length, size: a.length, metadata: { fromCache: !live } }); };
+      if (!subs.has(kind)) subs.set(kind, new Set()); subs.get(kind).add(run);
+      if (live) queueMicrotask(run); return () => subs.get(kind).delete(run); } }; }
+  const db = { collection: kind => ({ ...query(kind), doc: id => docRef(kind, id), async add(d) { const r = docRef(kind); await r.set(d); return r; } }) };
+
+  /* ---------- People ---------- */
+  const avatar = n => "data:image/svg+xml;charset=utf-8," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" rx="20" fill="#40826D"/><text x="20" y="25.5" text-anchor="middle" font-family="Jost,Arial,sans-serif" font-size="15" font-weight="600" fill="#fff">' +
+    n.split(/\s+/).map(w => w[0] || "").join("").slice(0, 2).toUpperCase().replace(/[^A-Z]/g, "") + "</text></svg>");
+  const person = m => ({ id: "team:" + m.key, name: m.name, avatarUrl: avatar(m.name), isMe: m.key === me.key });
+  const user = { me: async () => person(me), can: async () => true,
+    profiles: async ids => Object.fromEntries(roster.filter(m => ids.includes("team:" + m.key)).map(m => ["team:" + m.key, person(m)])),
+    search: async q => roster.filter(m => m.name.toLowerCase().includes((q || "").toLowerCase())).map(person) };
+
+  /* ---------- Files ---------- */
+  const assets = { async upload(file) { const id = crypto.randomUUID().replace(/-/g, "");
+    ok(await sb.storage.from("hub-files").upload(id, file, { contentType: file.type || "application/octet-stream" }));
+    return { id, contentType: file.type || "application/octet-stream", sizeBytes: file.size }; } };
+  const downloads = { async save({ filename, data }) { const u = URL.createObjectURL(data instanceof Blob ? data : new Blob([data]));
+    const a = document.createElement("a"); a.href = u; a.download = filename; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 60000); } };
+  async function fileWorker() {
+    if (!navigator.serviceWorker) return;
+    navigator.serviceWorker.addEventListener("message", async e => { if (e.data !== "hub-token" || !e.ports[0]) return;
+      const { data } = await sb.auth.getSession(); e.ports[0].postMessage(data.session ? { url: C.url, key: C.key, token: data.session.access_token } : null); });
+    navigator.serviceWorker.startMessages();
+    await navigator.serviceWorker.register("sw.js"); await navigator.serviceWorker.ready;
+    if (!navigator.serviceWorker.controller) await new Promise(r => { navigator.serviceWorker.addEventListener("controllerchange", r, { once: true }); setTimeout(r, 4000); });
+  }
+
+  /* Shopify, QuickBooks, Gmail, Calendar and the receipt reader are not connected here yet */
+  window.claude = { use: async n => ({ db, user, assets, downloads })[n] || null };
+
+  /* ---------- Sign in, then open the Hub ---------- */
+  const say = t => { $("msg").textContent = t; };
+  function form(t) { $("f").hidden = false; say(t || ""); $("b").disabled = false; }
+  async function open() {
+    if (started) return; started = true;
+    try {
+      say("Opening…"); $("b").disabled = true;
+      me = ok(await sb.rpc("hub_whoami"))[0];
+      if (!me) { await sb.auth.signOut(); started = false; return form("This email isn't on the Hub's team list. Ask Walter to add it."); }
+      const [r, page] = await Promise.all([sb.from("hub_members").select("key,name"), sb.storage.from("hub-app").download("index.html"), fileWorker().catch(() => {}), loadAll()]);
+      roster = ok(r); const html = await ok(page).text();
+      listen();
+      document.open(); document.write(html); document.close();
+      account();
+    } catch (e) { started = false; form("The Hub couldn't open. Check your connection and try again."); console.error(e); }
+  }
+  function account() {
+    const box = document.getElementById("who"); if (!box) return setTimeout(account, 200);
+    const link = (t, f) => { const b = document.createElement("button"); b.type = "button"; b.className = "btn link sm"; b.textContent = t; b.onclick = f; return b; };
+    const add = () => { if (box.querySelector("[data-acct]")) return; const s = document.createElement("span"); s.dataset.acct = "1"; s.style.cssText = "margin-left:auto;display:flex;flex-direction:column;align-items:flex-end";
+      s.append(link("Password", password), link("Sign out", async () => { await sb.auth.signOut(); location.reload(); })); box.append(s); };
+    new MutationObserver(add).observe(box, { childList: true }); add();
+  }
+  function password() {
+    const d = document.createElement("dialog"); d.style.cssText = "border:1px solid #CBD8D1;border-radius:10px;padding:24px;width:min(340px,90vw)";
+    d.innerHTML = '<form><h2 style="margin:0 0 12px">New password</h2><input class="inp" type="password" autocomplete="new-password" minlength="12" required aria-label="New password" placeholder="At least 12 characters"><p class="small" role="status"></p><div class="actions"><button class="btn" type="submit">Save</button><button class="btn ghost" type="button">Cancel</button></div></form>';
+    const f = d.querySelector("form"); f.onsubmit = async e => { e.preventDefault(); const r = await sb.auth.updateUser({ password: f.querySelector("input").value }); if (r.error) f.querySelector("p").textContent = r.error.message; else d.remove(); };
+    d.querySelector("[type=button]").onclick = () => d.remove(); document.body.append(d); d.showModal();
+  }
+  $("f").addEventListener("submit", async e => { e.preventDefault(); $("b").disabled = true; say("Signing in…");
+    const r = await sb.auth.signInWithPassword({ email: $("e").value.trim(), password: $("p").value });
+    if (r.error) return form(/invalid/i.test(r.error.message) ? "That email and password don't match." : r.error.message); open(); });
+  sb.auth.onAuthStateChange((ev) => { if (ev === "SIGNED_OUT" && me) location.reload(); });
+  sb.auth.getSession().then(({ data }) => data.session ? open() : form());
+})();
