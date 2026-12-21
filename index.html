@@ -16,6 +16,7 @@ input{display:block;width:100%;box-sizing:border-box;margin-top:5px;padding:11px
 button{width:100%;margin-top:8px;padding:12px;border:0;border-radius:6px;background:#1B3D32;color:#fff;font:500 12px Jost,Arial,sans-serif;letter-spacing:.14em;text-transform:uppercase;cursor:pointer}
 button:disabled{opacity:.6;cursor:default}
 :focus-visible{outline:2px solid #40826D;outline-offset:2px}
+.lnk{background:none;color:#40826D;letter-spacing:0;text-transform:none;font:400 13px Jost,Arial,sans-serif;padding:6px 0;text-decoration:underline}
 #msg{min-height:24px;margin:14px 0 0;color:#A0452A}
 </style>
 </head>
@@ -27,6 +28,7 @@ button:disabled{opacity:.6;cursor:default}
     <label>Email<input id="e" type="email" autocomplete="username" required></label>
     <label>Password<input id="p" type="password" autocomplete="current-password" required></label>
     <button id="b">Sign in</button>
+    <button id="r" type="button" class="lnk">Forgot or never set a password?</button>
   </form>
   <p id="msg" role="status">Opening&hellip;</p>
 </main>

@@ -92,6 +92,8 @@
   window.claude = { use: async n => ({ db, user, assets, downloads })[n] || null };
 
   /* ---------- Sign in, then open the Hub ---------- */
+  // Arriving from an invite or a reset email: ask for a password straight after the Hub opens
+  const fromLink = /type=(invite|recovery)/.test(location.hash);
   const say = t => { $("msg").textContent = t; };
   function form(t) { $("f").hidden = false; say(t || ""); $("b").disabled = false; }
   async function open() {
@@ -105,6 +107,7 @@
       listen();
       document.open(); document.write(html); document.close();
       account();
+      if (fromLink) { history.replaceState(null, "", location.pathname); setTimeout(password, 600); }
     } catch (e) { started = false; form("The Hub couldn't open. Check your connection and try again."); console.error(e); }
   }
   function account() {
@@ -116,13 +119,17 @@
   }
   function password() {
     const d = document.createElement("dialog"); d.style.cssText = "border:1px solid #CBD8D1;border-radius:10px;padding:24px;width:min(340px,90vw)";
-    d.innerHTML = '<form><h2 style="margin:0 0 12px">New password</h2><input class="inp" type="password" autocomplete="new-password" minlength="12" required aria-label="New password" placeholder="At least 12 characters"><p class="small" role="status"></p><div class="actions"><button class="btn" type="submit">Save</button><button class="btn ghost" type="button">Cancel</button></div></form>';
+    d.innerHTML = '<form><h2 style="margin:0 0 12px">'+(fromLink?"Set your password":"New password")+'</h2><input class="inp" type="password" autocomplete="new-password" minlength="12" required aria-label="New password" placeholder="At least 12 characters"><p class="small" role="status"></p><div class="actions"><button class="btn" type="submit">Save</button><button class="btn ghost" type="button">Cancel</button></div></form>';
     const f = d.querySelector("form"); f.onsubmit = async e => { e.preventDefault(); const r = await sb.auth.updateUser({ password: f.querySelector("input").value }); if (r.error) f.querySelector("p").textContent = r.error.message; else d.remove(); };
     d.querySelector("[type=button]").onclick = () => d.remove(); document.body.append(d); d.showModal();
   }
   $("f").addEventListener("submit", async e => { e.preventDefault(); $("b").disabled = true; say("Signing in…");
     const r = await sb.auth.signInWithPassword({ email: $("e").value.trim(), password: $("p").value });
     if (r.error) return form(/invalid/i.test(r.error.message) ? "That email and password don't match." : r.error.message); open(); });
+  $("r").addEventListener("click", async () => { const email = $("e").value.trim();
+    if (!email) return say("Type your email above, then press this again.");
+    const r = await sb.auth.resetPasswordForEmail(email, { redirectTo: location.origin + location.pathname });
+    say(r.error ? r.error.message : "Check your email for a link to set a new password."); });
   sb.auth.onAuthStateChange((ev) => { if (ev === "SIGNED_OUT" && me) location.reload(); });
   sb.auth.getSession().then(({ data }) => data.session ? open() : form());
 })();
