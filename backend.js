@@ -95,6 +95,13 @@
   // Arriving from an invite or a reset email: ask for a password straight after the Hub opens
   const fromLink = /type=(invite|recovery)/.test(location.hash);
   const say = t => { $("msg").textContent = t; };
+  // Always fetch the newest Hub page: skip the browser and storage caches so an upload shows on the next load
+  const freshPage = async () => {
+    const { data } = await sb.auth.getSession();
+    const r = await fetch(C.url + "/storage/v1/object/authenticated/hub-app/index.html?v=" + Date.now(),
+      { cache: "no-store", headers: { apikey: C.key, authorization: "Bearer " + data.session.access_token } });
+    if (!r.ok) throw new Error("Could not load the Hub page (" + r.status + ")");
+    return r; };
   function form(t) { $("f").hidden = false; say(t || ""); $("b").disabled = false; }
   async function open() {
     if (started) return; started = true;
@@ -102,8 +109,8 @@
       say("Opening…"); $("b").disabled = true;
       me = ok(await sb.rpc("hub_whoami"))[0];
       if (!me) { await sb.auth.signOut(); started = false; return form("This email isn't on the Hub's team list. Ask Walter to add it."); }
-      const [r, page] = await Promise.all([sb.from("hub_members").select("key,name"), sb.storage.from("hub-app").download("index.html"), fileWorker().catch(() => {}), loadAll()]);
-      roster = ok(r); const html = await ok(page).text();
+      const [r, page] = await Promise.all([sb.from("hub_members").select("key,name"), freshPage(), fileWorker().catch(() => {}), loadAll()]);
+      roster = ok(r); const html = await page.text();
       listen();
       document.open(); document.write(html); document.close();
       account();
