@@ -88,8 +88,19 @@
     if (!navigator.serviceWorker.controller) await new Promise(r => { navigator.serviceWorker.addEventListener("controllerchange", r, { once: true }); setTimeout(r, 4000); });
   }
 
-  /* Shopify, QuickBooks, Gmail, Calendar and the receipt reader are not connected here yet */
-  window.claude = { use: async n => ({ db, user, assets, downloads })[n] || null };
+  /* Gmail, Google Calendar and Shopify go through the hub's own Supabase function (supabase/functions/connect).
+     QuickBooks and the receipt reader are not connected here yet; the function says so when asked. */
+  const mcp = { async callTool(server, tool, input) {
+    const { data } = await sb.auth.getSession(); if (!data.session) throw Object.assign(new Error("Sign in to the hub first."), { code: "unauthenticated" });
+    let r; try { r = await fetch(C.url + "/functions/v1/connect", { method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + data.session.access_token, apikey: C.key },
+      body: JSON.stringify({ server, tool, input: input || {} }) }); }
+    catch (e) { throw Object.assign(new Error("The hub couldn't reach " + server + ". Check the connection and try again."), { code: "unavailable" }); }
+    const j = await r.json().catch(() => ({ ok: false, error: server + " didn't answer (" + r.status + ")." }));
+    if (!j.ok) throw Object.assign(new Error(j.error || "Request failed"), { code: r.status === 503 || r.status === 501 ? "not_connected" : "unavailable" });
+    const t = JSON.stringify(j.result); return { payload: t, content: [{ type: "text", text: t }], isError: false };
+  } };
+  window.claude = { use: async n => ({ db, user, assets, downloads, mcp })[n] || null };
 
   /* ---------- Sign in, then open the Hub ---------- */
   // Arriving from an invite or a reset email: ask for a password straight after the Hub opens
