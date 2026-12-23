@@ -113,15 +113,18 @@
       { cache: "no-store", headers: { apikey: C.key, authorization: "Bearer " + data.session.access_token } });
     if (!r.ok) throw new Error("Could not load the Hub page (" + r.status + ")");
     return r; };
-  function form(t) { $("f").hidden = false; say(t || ""); $("b").disabled = false; }
+  // The opening drawing: The Morris, then the VE mark, shown while the Hub loads
+  const veMark = $("velogo"), veSlot = $("loadmark"); if (veMark && veSlot && !veSlot.firstChild) veSlot.append(veMark.cloneNode(true));
+  const showLoader = on => document.body.classList.toggle("loading", on);
+  function form(t) { showLoader(false); $("f").hidden = false; $("msg").className = ""; say(t || ""); $("b").disabled = false; }
   async function open() {
     if (started) return; started = true;
     try {
-      say("Opening…"); $("b").disabled = true;
+      showLoader(true); say(""); $("b").disabled = true; const shown = new Promise(r => setTimeout(r, 2300));
       me = ok(await sb.rpc("hub_whoami"))[0];
       if (!me) { await sb.auth.signOut(); started = false; return form("This email isn't on the Hub's team list. Ask Walter to add it."); }
       const [r, page] = await Promise.all([sb.from("hub_members").select("key,name"), freshPage(), fileWorker().catch(() => {}), loadAll()]);
-      roster = ok(r); const html = await page.text();
+      roster = ok(r); const html = await page.text(); await shown;
       listen();
       document.open(); document.write(html); document.close();
       account();
@@ -141,7 +144,7 @@
     const f = d.querySelector("form"); f.onsubmit = async e => { e.preventDefault(); const r = await sb.auth.updateUser({ password: f.querySelector("input").value }); if (r.error) f.querySelector("p").textContent = r.error.message; else d.remove(); };
     d.querySelector("[type=button]").onclick = () => d.remove(); document.body.append(d); d.showModal();
   }
-  $("f").addEventListener("submit", async e => { e.preventDefault(); $("b").disabled = true; say("Signing in…");
+  $("f").addEventListener("submit", async e => { e.preventDefault(); $("b").disabled = true; $("msg").className = "ok"; say("Signing in…");
     const r = await sb.auth.signInWithPassword({ email: $("e").value.trim(), password: $("p").value });
     if (r.error) return form(/invalid/i.test(r.error.message) ? "That email and password don't match." : r.error.message); open(); });
   $("r").addEventListener("click", async () => { const email = $("e").value.trim();
