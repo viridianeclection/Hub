@@ -107,12 +107,21 @@
   const fromLink = /type=(invite|recovery)/.test(location.hash);
   const say = t => { $("msg").textContent = t; };
   // Always fetch the newest Hub page: skip the browser and storage caches so an upload shows on the next load
-  const freshPage = async () => {
+  // The Hub page lives encrypted in this site (app.enc); signed-in team members get the key from Supabase.
+  const storedPage = async () => {
     const { data } = await sb.auth.getSession();
     const r = await fetch(C.url + "/storage/v1/object/authenticated/hub-app/index.html?v=" + Date.now(),
       { cache: "no-store", headers: { apikey: C.key, authorization: "Bearer " + data.session.access_token } });
     if (!r.ok) throw new Error("Could not load the Hub page (" + r.status + ")");
-    return r; };
+    return r.text(); };
+  const sealedPage = async () => {
+    const k = ok(await sb.rpc("hub_page_key")); if (!k) throw new Error("no page key");
+    const r = await fetch("app.enc?v=" + Date.now(), { cache: "no-store" }); if (!r.ok) throw new Error("no app.enc");
+    const buf = new Uint8Array(await r.arrayBuffer());
+    const key = await crypto.subtle.importKey("raw", Uint8Array.from(atob(k), c => c.charCodeAt(0)), "AES-GCM", false, ["decrypt"]);
+    const gz = await crypto.subtle.decrypt({ name: "AES-GCM", iv: buf.slice(0, 12) }, key, buf.slice(12));
+    return new Response(new Blob([gz]).stream().pipeThrough(new DecompressionStream("gzip"))).text(); };
+  const freshPage = async () => { try { return await sealedPage(); } catch (e) { console.warn("Using the stored Hub page:", e); return storedPage(); } };
   // The opening drawing: The Morris, then the VE mark, shown while the Hub loads
   const veMark = $("velogo"), veSlot = $("loadmark"); if (veMark && veSlot && !veSlot.firstChild) veSlot.append(veMark.cloneNode(true));
   const showLoader = on => document.body.classList.toggle("loading", on);
@@ -124,7 +133,7 @@
       me = ok(await sb.rpc("hub_whoami"))[0];
       if (!me) { await sb.auth.signOut(); started = false; return form("This email isn't on the Hub's team list. Ask Walter to add it."); }
       const [r, page] = await Promise.all([sb.from("hub_members").select("key,name"), freshPage(), fileWorker().catch(() => {}), loadAll()]);
-      roster = ok(r); const html = await page.text(); await shown;
+      roster = ok(r); const html = page; await shown;
       listen();
       document.open(); document.write(html); document.close();
       account();
