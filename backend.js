@@ -90,7 +90,16 @@
 
   /* Gmail, Google Calendar and Shopify go through the hub's own Supabase function (supabase/functions/connect).
      QuickBooks and the receipt reader are not connected here yet; the function says so when asked. */
+  // Gmail refuses more than a few requests at once, so calls to each service wait their turn (3 at a time) and retry when told to slow down.
+  const lanes = {};
+  const lane = (server, job) => { const L = lanes[server] || (lanes[server] = { n: 0, q: [] });
+    return new Promise((res, rej) => { const go = () => { L.n++; job().then(res, rej).finally(() => { L.n--; const nx = L.q.shift(); if (nx) nx(); }); };
+      L.n < 3 ? go() : L.q.push(go); }); };
+  const busy = e => /concurrent|rate limit|quota|429|too many/i.test(e && e.message || "");
   const mcp = { async callTool(server, tool, input) {
+    return lane(server, async () => { for (let i = 0; ; i++) { try { return await mcp.call1(server, tool, input); }
+      catch (e) { if (i < 4 && busy(e)) { await new Promise(r => setTimeout(r, 800 * 2 ** i)); continue; } throw e; } } }); },
+    async call1(server, tool, input) {
     const { data } = await sb.auth.getSession(); if (!data.session) throw Object.assign(new Error("Sign in to the hub first."), { code: "unauthenticated" });
     let r; try { r = await fetch(C.url + "/functions/v1/connect", { method: "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + data.session.access_token, apikey: C.key },
