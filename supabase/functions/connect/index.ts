@@ -118,9 +118,11 @@ async function gmail(tool: string, i: any) {
       const q = new URLSearchParams({ maxResults: String(Math.min(+i.pageSize || 20, 50)) }); if (i.query) q.set("q", i.query); if (i.pageToken) q.set("pageToken", i.pageToken); if (i.includeTrash) q.set("includeSpamTrash", "true");
       const j: any = await gm("threads?" + q); const ids = (j.threads || []).map((t: any) => t.id);
       if (i.view === "THREAD_VIEW_IDS_ONLY") return { threads: ids.map((id: string) => ({ id })), nextPageToken: j.nextPageToken, resultCountEstimate: String(j.resultSizeEstimate || ids.length) };
-      const threads = await Promise.all(ids.map(async (id: string) => { const t: any = await gm("threads/" + id + "?" + fmtParam("MINIMAL"));
+      // Gmail refuses too many requests at once, so threads are read 5 at a time.
+      const one = async (id: string) => { const t: any = await gm("threads/" + id + "?" + fmtParam("MINIMAL"));
         const msgs = (t.messages || []).map((m: any) => shapeMsg(m)); const shown = i.view === "THREAD_VIEW_SUMMARY" ? msgs.slice(-1) : msgs.slice(-5);
-        return { id, messages: shown, messageCount: msgs.length, viewUrl: "https://mail.google.com/mail/?authuser=" + MAIL_USER + "#all/" + id }; }));
+        return { id, messages: shown, messageCount: msgs.length, viewUrl: "https://mail.google.com/mail/?authuser=" + MAIL_USER + "#all/" + id }; };
+      const threads: any[] = []; for (let k = 0; k < ids.length; k += 5) threads.push(...await Promise.all(ids.slice(k, k + 5).map(one)));
       return { threads, nextPageToken: j.nextPageToken, resultCountEstimate: String(j.resultSizeEstimate || threads.length) };
     }
     case "get_thread": { const t: any = await gm("threads/" + i.threadId + "?" + fmtParam(i.messageFormat || "PLAIN_TEXT"));
@@ -169,12 +171,14 @@ async function calendar(tool: string, i: any, me: string) {
     case "get_event": return await cg("calendars/" + id + "/events/" + encodeURIComponent(i.eventId));
     case "create_event": { const body: any = { summary: i.summary, location: i.location, description: i.description, start: when(i.startTime, !!i.allDay), end: when(i.endTime, !!i.allDay) };
       if (i.attendees) body.attendees = list(i.attendees).map(e => ({ email: e }));
-      return await cg("calendars/" + id + "/events?sendUpdates=" + (i.notificationLevel === "ALL" ? "all" : "none"), { method: "POST", body: JSON.stringify(body) }); }
+      if (i.meet) body.conferenceData = { createRequest: { requestId: crypto.randomUUID(), conferenceSolutionKey: { type: "hangoutsMeet" } } };
+      return await cg("calendars/" + id + "/events?conferenceDataVersion=1&sendUpdates=" + (i.notificationLevel === "ALL" ? "all" : "none"), { method: "POST", body: JSON.stringify(body) }); }
     case "update_event": { const ev: any = await cg("calendars/" + id + "/events/" + encodeURIComponent(i.eventId)); const patch: any = {};
       if (i.addedAttendees) { const have = new Set((ev.attendees || []).map((a: any) => a.email.toLowerCase())); patch.attendees = [...(ev.attendees || []), ...list(i.addedAttendees).filter(e => !have.has(e.toLowerCase())).map(e => ({ email: e }))]; }
       for (const k of ["summary", "location", "description"]) if (i[k] !== undefined) patch[k] = i[k];
       if (i.startTime) patch.start = when(i.startTime, !!i.allDay); if (i.endTime) patch.end = when(i.endTime, !!i.allDay);
-      return await cg("calendars/" + id + "/events/" + encodeURIComponent(i.eventId) + "?sendUpdates=" + (i.notificationLevel === "ALL" ? "all" : "none"), { method: "PATCH", body: JSON.stringify(patch) }); }
+      if (i.addMeet && !ev.hangoutLink) patch.conferenceData = { createRequest: { requestId: crypto.randomUUID(), conferenceSolutionKey: { type: "hangoutsMeet" } } };
+      return await cg("calendars/" + id + "/events/" + encodeURIComponent(i.eventId) + "?conferenceDataVersion=1&sendUpdates=" + (i.notificationLevel === "ALL" ? "all" : "none"), { method: "PATCH", body: JSON.stringify(patch) }); }
     case "delete_event": await cg("calendars/" + id + "/events/" + encodeURIComponent(i.eventId), { method: "DELETE" }); return { ok: true };
   }
   throw new Problem("The hub asked Google Calendar for something this connection doesn't do yet: " + tool);
