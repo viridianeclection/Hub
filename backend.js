@@ -99,7 +99,13 @@
     const j = await r.json().catch(() => ({ ok: false, error: server + " didn't answer (" + r.status + ")." }));
     if (!j.ok) throw Object.assign(new Error(j.error || "Request failed"), { code: r.status === 503 || r.status === 501 ? "not_connected" : "unavailable" });
     const t = JSON.stringify(j.result); return { payload: t, content: [{ type: "text", text: t }], isError: false };
-  } };
+  },
+    // Which connections this hub has. QuickBooks isn't wired into the hub's function yet.
+    async listTools(name) {
+      const here = ["Shopify", "Gmail", "Google Calendar"];
+      const list = (name ? [name] : [...here, "Intuit QuickBooks"]).map(server => ({ server, authStatus: here.includes(server) ? "connected" : "needs_reauth", tools: [] }));
+      return { servers: list };
+    } };
   window.claude = { use: async n => ({ db, user, assets, downloads, mcp })[n] || null };
 
   /* ---------- Sign in, then open the Hub ---------- */
