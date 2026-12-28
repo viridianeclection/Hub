@@ -81,7 +81,9 @@ async function gaProperty(): Promise<string> {
     const n = +(r?.[0]?.rows?.[0]?.metricValues?.[0]?.value || 0); if (r && n > most) { most = n; best = p; } }
   return gaProp = best;
 }
-const gaRun = async (prop: string, requests: unknown[]) => (await g(GA_SCOPE, "https://analyticsdata.googleapis.com/v1beta/" + prop + ":batchRunReports", { requests })).reports || [];
+// The shop sells to the United States only, and bots elsewhere (Singapore above all) swamp the counts.
+const US = { filter: { fieldName: "country", stringFilter: { value: "United States" } } };
+const gaRun = async (prop: string, requests: Record<string, unknown>[]) => (await g(GA_SCOPE, "https://analyticsdata.googleapis.com/v1beta/" + prop + ":batchRunReports", { requests: requests.map(q => ({ ...q, dimensionFilter: US })) })).reports || [];
 async function analytics(days: number) {
   const prop = await gaProperty();
   const cur = { startDate: days + "daysAgo", endDate: "yesterday", name: "now" }, prev = { startDate: 2 * days + "daysAgo", endDate: days + 1 + "daysAgo", name: "before" };
