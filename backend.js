@@ -101,7 +101,7 @@
       catch (e) { if (i < 4 && busy(e)) { await new Promise(r => setTimeout(r, 800 * 2 ** i)); continue; } throw e; } } }); },
     async call1(server, tool, input) {
     const { data } = await sb.auth.getSession(); if (!data.session) throw Object.assign(new Error("Sign in to the hub first."), { code: "unauthenticated" });
-    let r; try { r = await fetch(C.url + "/functions/v1/connect", { method: "POST",
+    let r; try { r = await fetch(C.url + "/functions/v1/" + (server === "Google Traffic" ? "traffic" : "connect"), { method: "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + data.session.access_token, apikey: C.key },
       body: JSON.stringify({ server, tool, input: input || {} }) }); }
     catch (e) { throw Object.assign(new Error("The hub couldn't reach " + server + ". Check the connection and try again."), { code: "unavailable" }); }
@@ -111,7 +111,7 @@
   },
     // Which connections this hub has. QuickBooks isn't wired into the hub's function yet.
     async listTools(name) {
-      const here = ["Shopify", "Gmail", "Google Calendar"];
+      const here = ["Shopify", "Gmail", "Google Calendar", "Google Traffic"];
       const list = (name ? [name] : [...here, "Intuit QuickBooks"]).map(server => ({ server, authStatus: here.includes(server) ? "connected" : "needs_reauth", tools: [] }));
       return { servers: list };
     } };
@@ -148,7 +148,7 @@
       me = ok(await sb.rpc("hub_whoami"))[0];
       if (!me) { await sb.auth.signOut(); started = false; return form("This email isn't on the Hub's team list. Ask Walter to add it."); }
       const [r, page] = await Promise.all([sb.from("hub_members").select("key,name"), freshPage(), fileWorker().catch(() => {}), loadAll()]);
-      roster = ok(r); const html = page; await shown;
+      roster = ok(r); const html = window.hubWebsite ? window.hubWebsite(page) : page; await shown;
       listen();
       document.open(); document.write(html); document.close();
       account();
