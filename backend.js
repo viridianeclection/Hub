@@ -39,15 +39,34 @@
     live = true; changed.forEach(tell);
   })().finally(() => { loading = null; })); }
   const mark = (k, i, g) => { const key = JSON.stringify([k, i]); dirty.add(key); g ? gone.add(key) : gone.delete(key); };
+  // Live updates: other people's changes arrive as they are saved. Every 20 seconds, and whenever the page or the
+  // internet comes back, it also asks for anything newer than the last change it knows about, in case one was missed.
+  let since = null, asking = false;
+  async function catchUp() {
+    if (asking || !live || document.hidden) return; asking = true;
+    try {
+      if (!since) { const r = ok(await sb.from("hub_docs").select("updated_at").order("updated_at", { ascending: false }).limit(1)); since = r[0] ? r[0].updated_at : new Date(0).toISOString(); return; }
+      const from = new Date(new Date(since).getTime() - 15000).toISOString();
+      const rows = ok(await sb.from("hub_docs").select("kind,id,data,updated_at").gte("updated_at", from).order("updated_at").limit(1000));
+      for (const r of rows) { if (r.updated_at > since) since = r.updated_at;
+        if (JSON.stringify(of(r.kind).get(r.id)) !== JSON.stringify(r.data)) { mark(r.kind, r.id); put(r); } }
+    } catch (e) {} finally { asking = false; } }
   function listen() {
-    sb.channel("hub").on("postgres_changes", { event: "*", schema: "public", table: "hub_docs" }, async p => {
-      if (p.eventType === "DELETE") { mark(p.old.kind, p.old.id, true); return drop(p.old.kind, p.old.id); }
-      let r = p.new; if (!r || !r.kind) return;
-      if (r.data === undefined || r.data === null) { const g = await sb.from("hub_docs").select("kind,id,data").eq("kind", r.kind).eq("id", r.id).maybeSingle(); if (!g.data) return; r = g.data; }
-      mark(r.kind, r.id); put(r);
-    }).subscribe(s => { if (s === "SUBSCRIBED") loadAll().catch(() => {}); });
-    let last = Date.now();
-    document.addEventListener("visibilitychange", () => { if (!document.hidden && Date.now() - last > 60000) { last = Date.now(); loadAll().catch(() => {}); } });
+    let ch = null, retry = null;
+    const join = () => { clearTimeout(retry); retry = null; const old = ch, mine = ch = sb.channel("hub-" + Date.now()); if (old) sb.removeChannel(old);
+      mine.on("postgres_changes", { event: "*", schema: "public", table: "hub_docs" }, async p => {
+        if (mine !== ch) return;
+        if (p.eventType === "DELETE") { mark(p.old.kind, p.old.id, true); return drop(p.old.kind, p.old.id); }
+        let r = p.new; if (!r || !r.kind) return;
+        if (r.data === undefined || r.data === null) { const g = await sb.from("hub_docs").select("kind,id,data").eq("kind", r.kind).eq("id", r.id).maybeSingle(); if (!g.data) return; r = g.data; }
+        mark(r.kind, r.id); put(r);
+      }).subscribe(s => { if (mine !== ch) return;
+        if (s === "SUBSCRIBED") { clearTimeout(retry); retry = null; loadAll().catch(() => {}); }
+        else if (!retry) retry = setTimeout(join, 5000); }); };
+    join(); let last = Date.now();
+    const back = () => { if (document.hidden) return; catchUp(); if (Date.now() - last > 60000) { last = Date.now(); loadAll().catch(() => {}); } };
+    document.addEventListener("visibilitychange", back); window.addEventListener("online", () => { last = 0; back(); });
+    setInterval(catchUp, 20000);
   }
   const newId = () => { const a = "abcdefghijklmnopqrstuvwxyz0123456789"; return [...crypto.getRandomValues(new Uint8Array(20))].map(b => a[b % 36]).join(""); };
   function docRef(kind, id = newId()) { return { id, path: kind + "/" + id,
