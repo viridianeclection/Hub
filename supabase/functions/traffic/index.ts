@@ -2,6 +2,7 @@
 // Uses the same Google service account secret as the connect function.
 // Optional secret GA4_PROPERTY_ID; otherwise the Analytics property is found by the shop's address.
 
+import { googleToken } from "./signin.ts";
 const env = (k: string) => Deno.env.get(k) || "";
 const SB_URL = env("SUPABASE_URL"), SB_ANON = env("SUPABASE_ANON_KEY");
 const DOMAIN = "viridianeclection.com";
@@ -11,30 +12,24 @@ const CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers
 class Problem extends Error { constructor(msg: string, public status = 400) { super(msg); } }
 const json = (o: unknown, status = 200) => new Response(JSON.stringify(o), { status, headers: { ...CORS, "Content-Type": "application/json" } });
 
-/* Only people on the hub's team list */
-async function member(req: Request) {
+/* The few records the Hub's schedule may touch */
+const SVC = env("SUPABASE_SERVICE_ROLE_KEY");
+async function rpc(fn: string, args: unknown): Promise<any> {
+  const r = await fetch(SB_URL + "/rest/v1/rpc/" + fn, { method: "POST", headers: { apikey: SVC, Authorization: "Bearer " + SVC, "Content-Type": "application/json" }, body: JSON.stringify(args) });
+  if (!r.ok) throw new Problem("The Hub's records answered " + r.status + ".", 502); const t = await r.text(); return t ? JSON.parse(t) : null;
+}
+/* Only the Hub's own schedule, or people on the hub's team list */
+async function member(req: Request): Promise<boolean> {
+  const key = req.headers.get("x-hub-key");
+  if (key) { if (await rpc("hub_sync_key_ok", { k: key })) return true; throw new Problem("Not allowed.", 401); }
   const r = await fetch(SB_URL + "/rest/v1/rpc/hub_whoami", { method: "POST", headers: { Authorization: req.headers.get("Authorization") || "", apikey: SB_ANON, "Content-Type": "application/json" }, body: "{}" });
   const rows = r.ok ? await r.json().catch(() => []) : [];
   if (!Array.isArray(rows) || !rows.length) throw new Problem("Sign in to the hub first.", 401);
+  return false;
 }
 
-const b64url = (b: ArrayBuffer | string) => { let s = ""; for (const x of typeof b === "string" ? new TextEncoder().encode(b) : new Uint8Array(b)) s += String.fromCharCode(x);
-  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); };
-const tokens = new Map<string, { t: string; exp: number }>();
-async function googleToken(scope: string): Promise<string> {
-  const c = tokens.get(scope); if (c && c.exp > Date.now() + 60e3) return c.t;
-  const raw = env("GOOGLE_SA_KEY"); if (!raw) throw new Problem("The Google service account hasn't been added to Supabase.", 503);
-  const sa = JSON.parse(raw), now = Math.floor(Date.now() / 1000), aud = "https://oauth2.googleapis.com/token";
-  const body = b64url(JSON.stringify({ alg: "RS256", typ: "JWT" })) + "." + b64url(JSON.stringify({ iss: sa.client_email, sub: MAIL_USER, scope, aud, iat: now, exp: now + 3600 }));
-  const der = Uint8Array.from(atob(String(sa.private_key).replace(/-----[^-]+-----/g, "").replace(/\s+/g, "")), ch => ch.charCodeAt(0));
-  const k = await crypto.subtle.importKey("pkcs8", der, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"]);
-  const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", k, new TextEncoder().encode(body));
-  const r = await fetch(aud, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion: body + "." + b64url(sig) }) });
-  const j = await r.json(); if (!r.ok) throw new Problem("Google refused the hub for " + MAIL_USER + ": " + (j.error_description || j.error || r.status), 502);
-  tokens.set(scope, { t: j.access_token, exp: Date.now() + (j.expires_in || 3600) * 1000 }); return j.access_token;
-}
 async function g(scope: string, url: string, body?: unknown): Promise<any> {
-  const r = await fetch(url, { method: body ? "POST" : "GET", headers: { Authorization: "Bearer " + await googleToken(scope), "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+  const r = await fetch(url, { method: body ? "POST" : "GET", headers: { Authorization: "Bearer " + await googleToken(MAIL_USER, scope), "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
   const j = await r.json().catch(() => ({})); if (!r.ok) throw new Problem((j.error && j.error.message) || "Google answered " + r.status, 502); return j;
 }
 
@@ -81,36 +76,74 @@ async function gaProperty(): Promise<string> {
     const n = +(r?.[0]?.rows?.[0]?.metricValues?.[0]?.value || 0); if (r && n > most) { most = n; best = p; } }
   return gaProp = best;
 }
-// The shop sells to the United States only, and bots elsewhere (Singapore above all) swamp the counts.
-const US = { filter: { fieldName: "country", stringFilter: { value: "United States" } } };
-const gaRun = async (prop: string, requests: Record<string, unknown>[]) => (await g(GA_SCOPE, "https://analyticsdata.googleapis.com/v1beta/" + prop + ":batchRunReports", { requests: requests.map(q => ({ ...q, dimensionFilter: US })) })).reports || [];
+/* ---------- Who counts as a visitor ----------
+   The shop sells to the United States only, so visits from elsewhere (Singapore's bots above all) are left out.
+   Inside the United States, bots arrive in batches that look alike: the same month, city, system and browser, dozens of visits, and next to nobody stays.
+   Google calls a visit "engaged" when it lasts over 10 seconds, opens a second page, or does something. A batch is left out whole when
+     20 or more visits have under 10% engaged, or average under 2 seconds on the site; or 10 or more visits have nobody engaged at all;
+     or the computer is a Linux desktop or won't name itself, which for this shop means servers in data centers, not shoppers.
+   A real person who looks and leaves is still counted, because others like them do stay. Judging by calendar month keeps 7, 28 and 90 days in agreement. */
+type F = Record<string, unknown>;
+const is = (fieldName: string, value: string): F => ({ filter: { fieldName, stringFilter: { value, caseSensitive: true } } });
+const all = (...expressions: F[]): F => ({ andGroup: { expressions } });
+const US = is("country", "United States");
+const BATCH = ["yearMonth", "city", "operatingSystem", "browser"], SERVERS = ["Linux", "(not set)"];
+export const isBot = (r: { sessions: number; engaged: number; seconds: number }) => (r.sessions >= 20 && (r.engaged / r.sessions < 0.1 || r.seconds / r.sessions < 2)) || (r.sessions >= 10 && r.engaged === 0);
+// In August and September 2026 a wave of bots faked staying on the page and can't be told apart, so nothing is compared with days before this.
+const CLEAN_FROM = "2026-10-01";
+const M = (...n: string[]) => n.map(name => ({ name })), D = M;
+const ga = async (prop: string, requests: F[]) => (await g(GA_SCOPE, "https://analyticsdata.googleapis.com/v1beta/" + prop + ":batchRunReports", { requests })).reports || [];
+const gaRun = (prop: string, requests: F[]) => ga(prop, requests.map(q => ({ ...q, dimensionFilter: US })));
+const val = (r: any, i = 0) => +(r?.metricValues?.[i]?.value || 0);
+async function visitors(prop: string, days: number) {
+  const first = new Date(Date.now() - 2 * days * 864e5).toISOString().slice(0, 8) + "01";
+  const notServer: F = { notExpression: { filter: { fieldName: "operatingSystem", inListFilter: { values: SERVERS } } } }, base = all(US, notServer);
+  const [b] = await ga(prop, [{ dateRanges: [{ startDate: first, endDate: "today" }], dimensions: D(...BATCH), metrics: M("sessions", "engagedSessions", "userEngagementDuration"), orderBys: [{ metric: { metricName: "sessions" }, desc: true }], limit: "5000", dimensionFilter: base }]);
+  const rows = (b?.rows || []).map((r: any) => ({ k: r.dimensionValues.map((v: any) => v.value) as string[], sessions: val(r), engaged: val(r, 1), seconds: val(r, 2) }));
+  const bots = rows.filter(isBot).slice(0, 400);
+  const people = bots.length ? all(US, notServer, { notExpression: { orGroup: { expressions: bots.map((x: any) => all(...BATCH.map((d, i) => is(d, x.k[i])))) } } }) : base;
+  return { people, bots };
+}
 async function analytics(days: number) {
-  const prop = await gaProperty();
+  const prop = await gaProperty(), { people, bots } = await visitors(prop, days);
   const cur = { startDate: days + "daysAgo", endDate: "yesterday", name: "now" }, prev = { startDate: 2 * days + "daysAgo", endDate: days + 1 + "daysAgo", name: "before" };
-  const M = (...n: string[]) => n.map(name => ({ name })), D = M;
-  const top = (dim: string, limit: number) => ({ dateRanges: [cur], dimensions: D(dim), metrics: M("sessions"), orderBys: [{ metric: { metricName: "sessions" }, desc: true }], limit: String(limit) });
-  const keys = ["sessions", "activeUsers", "engagementRate", "addToCarts", "checkouts", "ecommercePurchases", "purchaseRevenue"];
-  const [t, daily, channels, landing, cities] = await gaRun(prop, [
-    { dateRanges: [cur, prev], metrics: M(...keys) },
-    { dateRanges: [{ startDate: 2 * days + "daysAgo", endDate: "yesterday" }], dimensions: D("date"), metrics: M("sessions"), orderBys: [{ dimension: { dimensionName: "date" } }], limit: "400" },
-    top("sessionDefaultChannelGroup", 8), top("landingPage", 10), top("city", 8)]);
-  const totals = (name: string) => { const r = (t?.rows || []).find((x: any) => x.dimensionValues?.some((v: any) => v.value === name)); return Object.fromEntries(keys.map((k, i) => [k, +(r?.metricValues?.[i]?.value || 0)])); };
-  const rows = (r: any) => (r?.rows || []).map((x: any) => ({ k: x.dimensionValues[0].value, n: +x.metricValues[0].value }));
+  const top = (dim: string, limit: number) => ({ dateRanges: [cur], dimensions: D(dim), metrics: M("sessions"), orderBys: [{ metric: { metricName: "sessions" }, desc: true }], limit: String(limit), dimensionFilter: people });
+  const keys = ["sessions", "activeUsers", "engagementRate"], steps = ["view_item", "add_to_cart", "begin_checkout", "purchase"];
+  // Steps are counted as visits that did it at least once, so a rate can never be inflated by one visit doing it five times.
+  const [[t, daily, channels, landing, cities], [step, now, raw]] = await Promise.all([ga(prop, [
+    { dateRanges: [cur, prev], metrics: M(...keys), dimensionFilter: people },
+    { dateRanges: [{ startDate: 2 * days + "daysAgo", endDate: "yesterday" }], dimensions: D("date"), metrics: M("sessions"), orderBys: [{ dimension: { dimensionName: "date" } }], limit: "400", dimensionFilter: people },
+    top("sessionDefaultChannelGroup", 8), top("landingPage", 10), top("city", 8)]), ga(prop, [
+    { dateRanges: [cur, prev], dimensions: D("eventName"), metrics: M("sessions"), dimensionFilter: all(people, { filter: { fieldName: "eventName", inListFilter: { values: steps } } }) },
+    { dateRanges: [{ startDate: "today", endDate: "today" }], metrics: M("sessions", "activeUsers"), dimensionFilter: people },
+    { dateRanges: [cur], dimensions: D("country"), metrics: M("sessions"), limit: "300" }])]);
+  const named = (r: any, name: string) => (r?.rows || []).filter((x: any) => x.dimensionValues?.some((v: any) => v.value === name));
+  const did = (name: string, ev: string) => val(named(step, name).find((x: any) => x.dimensionValues[0].value === ev));
+  const totals = (name: string) => { const r = named(t, name)[0]; return { ...Object.fromEntries(keys.map((k, i) => [k, val(r, i)])), viewed: did(name, "view_item"), addToCarts: did(name, "add_to_cart"), checkouts: did(name, "begin_checkout"), gaPurchases: did(name, "purchase") } as any; };
+  const rows = (r: any) => (r?.rows || []).map((x: any) => ({ k: x.dimensionValues[0].value, n: val(x) }));
   // "Yesterday" follows the property's own time zone.
-  const tz = t?.metadata?.timeZone || TZ, to = day(new Intl.DateTimeFormat("en-CA", { timeZone: tz }).format(new Date()), -1);
+  const tz = t?.metadata?.timeZone || TZ, local = (d: Date) => new Intl.DateTimeFormat("en-CA", { timeZone: tz }).format(d), to = day(local(new Date()), -1);
   const by = new Map(rows(daily).map((r: any) => [r.k.replace(/(\d{4})(\d\d)(\d\d)/, "$1-$2-$3"), r.n]));
   const span = (a: string) => Array.from({ length: days }, (_, i) => ({ d: day(a, i), sessions: by.get(day(a, i)) || 0 }));
-  const from = day(to, -(days - 1));
-  return { property: prop, days, from, to, total: totals("now"), prev: totals("before"), series: span(from), before: span(day(from, -days)), channels: rows(channels), landing: rows(landing), cities: rows(cities) };
+  const from = day(to, -(days - 1)), pFrom = day(from, -days);
+  // Sales come from the Hub's own Shopify orders, which miss nothing; Google misses buyers who block tracking.
+  const sales = Object.values(await rpc("hub_sync_read", { p_kind: "orders" })).filter((o: any) => o.channelKey === "web" && !o.canceled && !/^walter hinchman$/i.test(o.customer || "")).map((o: any) => ({ d: local(new Date(o.date)), total: +o.total || 0 }));
+  const sold = (a: string, b: string) => { const x = sales.filter((o: any) => o.d >= a && o.d <= b); return { orders: x.length, revenue: x.reduce((s: number, o: any) => s + o.total, 0) }; };
+  const everyone = rows(raw), us = everyone.find((x: any) => x.k === "United States")?.n || 0, whole = everyone.reduce((a: number, x: any) => a + x.n, 0), total = { ...totals("now"), ...sold(from, to) };
+  return { property: prop, days, from, to, total, prev: pFrom >= CLEAN_FROM ? { ...totals("before"), ...sold(pFrom, day(from, -1)) } : null, series: span(from), before: pFrom >= CLEAN_FROM ? span(pFrom) : [], channels: rows(channels), landing: rows(landing), cities: rows(cities),
+    today: { sessions: val(now?.rows?.[0]), people: val(now?.rows?.[0], 1), ...sold(day(to, 1), day(to, 1)) },
+    left: { all: whole, abroad: whole - us, bots: Math.max(0, us - total.sessions), batches: bots.length }, batches: bots.slice(0, 40).map((b: any) => ({ month: b.k[0], city: b.k[1], system: b.k[2], browser: b.k[3], visits: b.sessions, seconds: Math.round(b.seconds / b.sessions * 10) / 10 })) };
 }
 Deno.serve(async req => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
   try {
-    await member(req); const { input } = await req.json();
-    const days = [7, 28, 90].includes(+input?.days) ? +input.days : 28;
+    const scheduled = await member(req), { input } = await req.json().catch(() => ({}));
     // Each half stands alone, so one can show while the other is still being connected.
     const part = (p: Promise<unknown>) => p.then(data => ({ ok: true, data }), e => ({ ok: false, setup: setupNeeded(String(e.message)), error: String(e.message) }));
-    const [search, visits] = await Promise.all([part(searchConsole(days)), part(analytics(days))]);
-    return json({ ok: true, result: { search, visits, at: new Date().toISOString() } });
+    const overview = async (days: number) => { const [search, visits] = await Promise.all([part(searchConsole(days)), part(analytics(days))]); return { search, visits, at: new Date().toISOString() }; };
+    // The schedule saves all three spans, so the page opens with fresh numbers for everyone. A failed read never replaces a good one.
+    if (scheduled) { const done: any = {}; for (const days of [28, 7, 90]) { const o = await overview(days); done[days] = o.search.ok && o.visits.ok ? "saved" : (o.search as any).error || (o.visits as any).error;
+      if (done[days] === "saved") await rpc("hub_sync_write", { p_kind: "meta", p_id: "analytics-" + days, p_data: o, p_new: false }); } return json({ ok: true, result: done }); }
+    return json({ ok: true, result: await overview([7, 28, 90].includes(+input?.days) ? +input.days : 28) });
   } catch (e) { return json({ ok: false, error: String((e as Error).message || e) }, e instanceof Problem ? e.status : 500); }
 });
