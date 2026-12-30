@@ -53,12 +53,19 @@ async function searchConsole(days: number) {
   const from = day(to, -(days - 1)), pTo = day(from, -1), pFrom = day(pTo, -(days - 1));
   const by = new Map(daily.map((r: any) => [r.keys[0], r]));
   const span = (a: string) => Array.from({ length: days }, (_, i) => { const d = day(a, i), r: any = by.get(d); return { d, clicks: r?.clicks || 0, impressions: r?.impressions || 0, ctr: r ? r.ctr : null, position: r ? r.position : null }; });
-  const [t, pt, qs, pqs, pages] = await Promise.all([q(from, to, []), q(pFrom, pTo, []), q(from, to, ["query"], 25), q(pFrom, pTo, ["query"], 1000), q(from, to, ["page"], 10)]);
+  const [t, pt, qs, pqs, pages, wide, pPages, devices] = await Promise.all([q(from, to, []), q(pFrom, pTo, []), q(from, to, ["query"], 25), q(pFrom, pTo, ["query"], 1000), q(from, to, ["page"], 10),
+    q(from, to, ["query"], 400), q(pFrom, pTo, ["page"], 1000), q(from, to, ["device"])]);
+  const pagesAll = await q(from, to, ["page"], 100);
   const tot = (r: any) => r ? { clicks: r.clicks, impressions: r.impressions, ctr: r.ctr, position: r.position } : { clicks: 0, impressions: 0, ctr: null, position: null };
-  const was = new Map(pqs.map((r: any) => [r.keys[0], r.position]));
+  const was = new Map(pqs.map((r: any) => [r.keys[0], r.position])), wasClicks = new Map(pqs.map((r: any) => [r.keys[0], r.clicks])), pageWas = new Map(pPages.map((r: any) => [r.keys[0], r.clicks]));
+  const r1 = (n: number) => Math.round(n * 10) / 10;
+  // Every search Google named, with last span's clicks and place, so the page can find openings: near page one, seen but not clicked, rising and falling.
+  const terms = wide.map((r: any) => ({ q: r.keys[0], c: r.clicks, i: r.impressions, p: r1(r.position), pc: wasClicks.get(r.keys[0]) ?? null, pp: was.has(r.keys[0]) ? r1(was.get(r.keys[0]) as number) : null }));
+  const pageStats = pagesAll.map((r: any) => ({ url: r.keys[0], c: r.clicks, i: r.impressions, p: r1(r.position), pc: pageWas.get(r.keys[0]) ?? null }));
   return { site, days, from, to, total: tot(t[0]), prev: tot(pt[0]), series: span(from), before: span(pFrom),
     queries: qs.map((r: any) => ({ q: r.keys[0], clicks: r.clicks, impressions: r.impressions, position: r.position, was: was.get(r.keys[0]) ?? null })),
-    pages: pages.map((r: any) => ({ url: r.keys[0], clicks: r.clicks, impressions: r.impressions, position: r.position })) };
+    pages: pages.map((r: any) => ({ url: r.keys[0], clicks: r.clicks, impressions: r.impressions, position: r.position })),
+    terms, pageStats, devices: devices.map((r: any) => ({ k: r.keys[0], c: r.clicks, i: r.impressions, p: r1(r.position) })) };
 }
 let gaProp = "";
 async function gaProperty(): Promise<string> {
@@ -118,6 +125,11 @@ async function analytics(days: number) {
     { dateRanges: [cur, prev], dimensions: D("eventName"), metrics: M("sessions"), dimensionFilter: all(people, { filter: { fieldName: "eventName", inListFilter: { values: steps } } }) },
     { dateRanges: [{ startDate: "today", endDate: "today" }], metrics: M("sessions", "activeUsers"), dimensionFilter: people },
     { dateRanges: [cur], dimensions: D("country"), metrics: M("sessions"), limit: "300" }])]);
+  // Where visits come from in detail, which devices, how each first page holds people, and which pieces get looked at but not added.
+  const quality = (dims: string[], limit: number) => ({ dateRanges: [cur], dimensions: D(...dims), metrics: M("sessions", "engagementRate", "ecommercePurchases", "purchaseRevenue"), orderBys: [{ metric: { metricName: "sessions" }, desc: true }], limit: String(limit), dimensionFilter: people });
+  const [refs, devs, lands] = await ga(prop, [quality(["sessionSource", "sessionMedium"], 25), quality(["deviceCategory"], 5), quality(["landingPage"], 40)]);
+  const [items] = await ga(prop, [{ dateRanges: [cur], dimensions: D("itemName"), metrics: M("itemsViewed", "itemsAddedToCart", "itemsPurchased"), orderBys: [{ metric: { metricName: "itemsViewed" }, desc: true }], limit: "60", dimensionFilter: people }]).catch(() => [null]);
+  const q4 = (r: any) => (r?.rows || []).map((x: any) => ({ k: x.dimensionValues.map((v: any) => v.value).join(" / "), n: val(x), er: Math.round(val(x, 1) * 1000) / 1000, buys: val(x, 2), rev: Math.round(val(x, 3) * 100) / 100 }));
   const named = (r: any, name: string) => (r?.rows || []).filter((x: any) => x.dimensionValues?.some((v: any) => v.value === name));
   const did = (name: string, ev: string) => val(named(step, name).find((x: any) => x.dimensionValues[0].value === ev));
   const totals = (name: string) => { const r = named(t, name)[0]; return { ...Object.fromEntries(keys.map((k, i) => [k, val(r, i)])), viewed: did(name, "view_item"), addToCarts: did(name, "add_to_cart"), checkouts: did(name, "begin_checkout"), gaPurchases: did(name, "purchase") } as any; };
@@ -132,6 +144,8 @@ async function analytics(days: number) {
   const sold = (a: string, b: string) => { const x = sales.filter((o: any) => o.d >= a && o.d <= b); return { orders: x.length, revenue: x.reduce((s: number, o: any) => s + o.total, 0) }; };
   const everyone = rows(raw), us = everyone.find((x: any) => x.k === "United States")?.n || 0, whole = everyone.reduce((a: number, x: any) => a + x.n, 0), total = { ...totals("now"), ...sold(from, to) };
   return { property: prop, days, from, to, total, prev: pFrom >= CLEAN_FROM ? { ...totals("before"), ...sold(pFrom, day(from, -1)) } : null, series: span(from), before: pFrom >= CLEAN_FROM ? span(pFrom) : [], channels: rows(channels), landing: rows(landing), cities: rows(cities),
+    sources: q4(refs), devices: q4(devs), landings: q4(lands),
+    items: items ? (items.rows || []).map((x: any) => ({ k: x.dimensionValues[0].value, viewed: val(x), added: val(x, 1), bought: val(x, 2) })) : null,
     today: { sessions: val(now?.rows?.[0]), people: val(now?.rows?.[0], 1), ...sold(to, to) },
     left: { all: whole, abroad: whole - us, bots: Math.max(0, us - total.sessions), batches: bots.length }, batches: bots.slice(0, 40).map((b: any) => ({ month: b.k[0], city: b.k[1], system: b.k[2], browser: b.k[3], visits: b.sessions, seconds: Math.round(b.seconds / b.sessions * 10) / 10 })) };
 }
