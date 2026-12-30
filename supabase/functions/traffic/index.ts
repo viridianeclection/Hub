@@ -106,13 +106,14 @@ async function visitors(prop: string, days: number) {
 }
 async function analytics(days: number) {
   const prop = await gaProperty(), { people, bots } = await visitors(prop, days);
-  const cur = { startDate: days + "daysAgo", endDate: "yesterday", name: "now" }, prev = { startDate: 2 * days + "daysAgo", endDate: days + 1 + "daysAgo", name: "before" };
+  // The span runs through today, so every refresh picks up new visits; the comparison is the same number of days just before it.
+  const cur = { startDate: days - 1 + "daysAgo", endDate: "today", name: "now" }, prev = { startDate: 2 * days - 1 + "daysAgo", endDate: days + "daysAgo", name: "before" };
   const top = (dim: string, limit: number) => ({ dateRanges: [cur], dimensions: D(dim), metrics: M("sessions"), orderBys: [{ metric: { metricName: "sessions" }, desc: true }], limit: String(limit), dimensionFilter: people });
   const keys = ["sessions", "activeUsers", "engagementRate"], steps = ["view_item", "add_to_cart", "begin_checkout", "purchase"];
   // Steps are counted as visits that did it at least once, so a rate can never be inflated by one visit doing it five times.
   const [[t, daily, channels, landing, cities], [step, now, raw]] = await Promise.all([ga(prop, [
     { dateRanges: [cur, prev], metrics: M(...keys), dimensionFilter: people },
-    { dateRanges: [{ startDate: 2 * days + "daysAgo", endDate: "yesterday" }], dimensions: D("date"), metrics: M("sessions"), orderBys: [{ dimension: { dimensionName: "date" } }], limit: "400", dimensionFilter: people },
+    { dateRanges: [{ startDate: 2 * days - 1 + "daysAgo", endDate: "today" }], dimensions: D("date"), metrics: M("sessions"), orderBys: [{ dimension: { dimensionName: "date" } }], limit: "400", dimensionFilter: people },
     top("sessionDefaultChannelGroup", 8), top("landingPage", 10), top("city", 8)]), ga(prop, [
     { dateRanges: [cur, prev], dimensions: D("eventName"), metrics: M("sessions"), dimensionFilter: all(people, { filter: { fieldName: "eventName", inListFilter: { values: steps } } }) },
     { dateRanges: [{ startDate: "today", endDate: "today" }], metrics: M("sessions", "activeUsers"), dimensionFilter: people },
@@ -121,8 +122,8 @@ async function analytics(days: number) {
   const did = (name: string, ev: string) => val(named(step, name).find((x: any) => x.dimensionValues[0].value === ev));
   const totals = (name: string) => { const r = named(t, name)[0]; return { ...Object.fromEntries(keys.map((k, i) => [k, val(r, i)])), viewed: did(name, "view_item"), addToCarts: did(name, "add_to_cart"), checkouts: did(name, "begin_checkout"), gaPurchases: did(name, "purchase") } as any; };
   const rows = (r: any) => (r?.rows || []).map((x: any) => ({ k: x.dimensionValues[0].value, n: val(x) }));
-  // "Yesterday" follows the property's own time zone.
-  const tz = t?.metadata?.timeZone || TZ, local = (d: Date) => new Intl.DateTimeFormat("en-CA", { timeZone: tz }).format(d), to = day(local(new Date()), -1);
+  // "Today" follows the property's own time zone.
+  const tz = t?.metadata?.timeZone || TZ, local = (d: Date) => new Intl.DateTimeFormat("en-CA", { timeZone: tz }).format(d), to = local(new Date());
   const by = new Map(rows(daily).map((r: any) => [r.k.replace(/(\d{4})(\d\d)(\d\d)/, "$1-$2-$3"), r.n]));
   const span = (a: string) => Array.from({ length: days }, (_, i) => ({ d: day(a, i), sessions: by.get(day(a, i)) || 0 }));
   const from = day(to, -(days - 1)), pFrom = day(from, -days);
@@ -131,7 +132,7 @@ async function analytics(days: number) {
   const sold = (a: string, b: string) => { const x = sales.filter((o: any) => o.d >= a && o.d <= b); return { orders: x.length, revenue: x.reduce((s: number, o: any) => s + o.total, 0) }; };
   const everyone = rows(raw), us = everyone.find((x: any) => x.k === "United States")?.n || 0, whole = everyone.reduce((a: number, x: any) => a + x.n, 0), total = { ...totals("now"), ...sold(from, to) };
   return { property: prop, days, from, to, total, prev: pFrom >= CLEAN_FROM ? { ...totals("before"), ...sold(pFrom, day(from, -1)) } : null, series: span(from), before: pFrom >= CLEAN_FROM ? span(pFrom) : [], channels: rows(channels), landing: rows(landing), cities: rows(cities),
-    today: { sessions: val(now?.rows?.[0]), people: val(now?.rows?.[0], 1), ...sold(day(to, 1), day(to, 1)) },
+    today: { sessions: val(now?.rows?.[0]), people: val(now?.rows?.[0], 1), ...sold(to, to) },
     left: { all: whole, abroad: whole - us, bots: Math.max(0, us - total.sessions), batches: bots.length }, batches: bots.slice(0, 40).map((b: any) => ({ month: b.k[0], city: b.k[1], system: b.k[2], browser: b.k[3], visits: b.sessions, seconds: Math.round(b.seconds / b.sessions * 10) / 10 })) };
 }
 Deno.serve(async req => {
