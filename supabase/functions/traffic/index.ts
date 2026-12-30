@@ -56,13 +56,21 @@ async function searchConsole(days: number) {
   const [t, pt, qs, pqs, pages, wide, pPages, devices] = await Promise.all([q(from, to, []), q(pFrom, pTo, []), q(from, to, ["query"], 25), q(pFrom, pTo, ["query"], 1000), q(from, to, ["page"], 10),
     q(from, to, ["query"], 400), q(pFrom, pTo, ["page"], 1000), q(from, to, ["device"])]);
   const pagesAll = await q(from, to, ["page"], 100);
+  // The newest days, which Google is still counting, and the latest 24 hours it has. Shown apart from the finished span; if Google won't give them, the rest still loads.
+  const early = async (startDate: string, dimensions: string[], dataState: string) =>
+    ((await sc("sites/" + encodeURIComponent(site) + "/searchAnalytics/query", { startDate, endDate: now, dimensions, dataState, rowLimit: 200 }).catch(() => ({}))) as any).rows || [];
+  const [newest, hours] = await Promise.all([early(day(to, 1), ["date"], "all"), early(day(now, -3), ["hour"], "hourly_all")]);
+  const fresh = newest.filter((r: any) => r.keys[0] > to).map((r: any) => ({ d: r.keys[0], c: r.clicks, i: r.impressions })).sort((a: any, b: any) => a.d < b.d ? -1 : 1);
+  const lastHour = Math.max(0, ...hours.map((r: any) => Date.parse(r.keys[0]) || 0));
+  const recent = hours.filter((r: any) => Date.parse(r.keys[0]) > lastHour - 24 * 36e5);
+  const last24 = lastHour ? { c: recent.reduce((n: number, r: any) => n + r.clicks, 0), i: recent.reduce((n: number, r: any) => n + r.impressions, 0), to: new Date(lastHour + 36e5).toISOString() } : null;
   const tot = (r: any) => r ? { clicks: r.clicks, impressions: r.impressions, ctr: r.ctr, position: r.position } : { clicks: 0, impressions: 0, ctr: null, position: null };
   const was = new Map(pqs.map((r: any) => [r.keys[0], r.position])), wasClicks = new Map(pqs.map((r: any) => [r.keys[0], r.clicks])), pageWas = new Map(pPages.map((r: any) => [r.keys[0], r.clicks]));
   const r1 = (n: number) => Math.round(n * 10) / 10;
   // Every search Google named, with last span's clicks and place, so the page can find openings: near page one, seen but not clicked, rising and falling.
   const terms = wide.map((r: any) => ({ q: r.keys[0], c: r.clicks, i: r.impressions, p: r1(r.position), pc: wasClicks.get(r.keys[0]) ?? null, pp: was.has(r.keys[0]) ? r1(was.get(r.keys[0]) as number) : null }));
   const pageStats = pagesAll.map((r: any) => ({ url: r.keys[0], c: r.clicks, i: r.impressions, p: r1(r.position), pc: pageWas.get(r.keys[0]) ?? null }));
-  return { site, days, from, to, total: tot(t[0]), prev: tot(pt[0]), series: span(from), before: span(pFrom),
+  return { site, days, from, to, fresh, last24, total: tot(t[0]), prev: tot(pt[0]), series: span(from), before: span(pFrom),
     queries: qs.map((r: any) => ({ q: r.keys[0], clicks: r.clicks, impressions: r.impressions, position: r.position, was: was.get(r.keys[0]) ?? null })),
     pages: pages.map((r: any) => ({ url: r.keys[0], clicks: r.clicks, impressions: r.impressions, position: r.position })),
     terms, pageStats, devices: devices.map((r: any) => ({ k: r.keys[0], c: r.clicks, i: r.impressions, p: r1(r.position) })) };
