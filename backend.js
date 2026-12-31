@@ -107,8 +107,8 @@
     if (!navigator.serviceWorker.controller) await new Promise(r => { navigator.serviceWorker.addEventListener("controllerchange", r, { once: true }); setTimeout(r, 4000); });
   }
 
-  /* Gmail, Google Calendar and Shopify go through the hub's own Supabase function (supabase/functions/connect).
-     QuickBooks and the receipt reader are not connected here yet; the function says so when asked. */
+  /* Gmail, Google Calendar, Shopify and QuickBooks go through the hub's own Supabase function (supabase/functions/connect).
+     The receipt reader is not connected here yet; the function says so when asked. */
   // Gmail refuses more than a few requests at once, so calls to each service wait their turn (3 at a time) and retry when told to slow down.
   const lanes = {};
   const lane = (server, job) => { const L = lanes[server] || (lanes[server] = { n: 0, q: [] });
@@ -126,11 +126,14 @@
     catch (e) { throw Object.assign(new Error("The hub couldn't reach " + server + ". Check the connection and try again."), { code: "unavailable" }); }
     const j = await r.json().catch(() => ({ ok: false, error: server + " didn't answer (" + r.status + ")." }));
     if (!j.ok) throw Object.assign(new Error(j.error || "Request failed"), { code: r.status === 503 || r.status === 501 ? "not_connected" : "unavailable" });
+    // QuickBooks answers as text or JSON in the layout of Intuit's connector; everything else as JSON.
+    if (j.result && j.result.__mcp) return { payload: j.result.text, content: [{ type: "text", text: j.result.text }], structuredContent: j.result.data, isError: false };
     const t = JSON.stringify(j.result); return { payload: t, content: [{ type: "text", text: t }], isError: false };
   },
-    // Which connections this hub has. QuickBooks isn't wired into the hub's function yet.
+    // Which connections this hub has. QuickBooks counts once someone has connected it (Connect QuickBooks in the account menu).
     async listTools(name) {
       const here = ["Shopify", "Gmail", "Google Calendar", "Google Traffic", "Hub Sync"];
+      try { const q = (await sb.rpc("hub_qbo_status")).data; if (q && q.connected) here.push("Intuit QuickBooks"); } catch (e) {}
       const list = (name ? [name] : [...here, "Intuit QuickBooks"]).map(server => ({ server, authStatus: here.includes(server) ? "connected" : "needs_reauth", tools: [] }));
       return { servers: list };
     } };
@@ -178,9 +181,21 @@
     const box = document.getElementById("who"); if (!box) return setTimeout(account, 200);
     const link = (t, f) => { const b = document.createElement("button"); b.type = "button"; b.className = "btn link sm"; b.textContent = t; b.onclick = f; return b; };
     const add = () => { if (box.querySelector("[data-acct]")) return; const s = document.createElement("span"); s.dataset.acct = "1"; s.style.cssText = "margin-left:auto;display:flex;flex-direction:column;align-items:flex-end";
-      s.append(link("Password", password), link("Sign out", async () => { await sb.auth.signOut(); location.reload(); })); box.append(s); };
+      s.append(link("QuickBooks", quickbooks), link("Password", password), link("Sign out", async () => { await sb.auth.signOut(); location.reload(); })); box.append(s); };
     new MutationObserver(add).observe(box, { childList: true }); add();
   }
+  // QuickBooks: one person connects it once, in Intuit's own window; then it works for everyone.
+  async function quickbooks() {
+    const st = (await sb.rpc("hub_qbo_status")).data || {};
+    if (st.connected && !confirm("QuickBooks is connected" + (st.by ? " (by " + st.by + ")" : "") + ". Connect it again?")) return;
+    const { data } = await sb.auth.getSession();
+    const r = await fetch(C.url + "/functions/v1/qbo-auth", { method: "POST", headers: { Authorization: "Bearer " + data.session.access_token, apikey: C.key } });
+    const j = await r.json().catch(() => ({}));
+    if (j.url) location.href = j.url; else alert(j.error || "QuickBooks couldn't be reached. Try again in a minute.");
+  }
+  // Back from Intuit: say how it went once, then tidy the address.
+  { const m = /[?&]qbo=([^&#]*)/.exec(location.search); if (m) { const msg = decodeURIComponent(m[1]); history.replaceState(null, "", location.pathname + location.hash);
+    setTimeout(() => alert(msg === "connected" ? "QuickBooks is connected to the Hub." : msg), 2500); } }
   function password() {
     const d = document.createElement("dialog"); d.style.cssText = "border:1px solid #CBD8D1;border-radius:10px;padding:24px;width:min(340px,90vw)";
     d.innerHTML = '<form><h2 style="margin:0 0 12px">'+(fromLink?"Set your password":"New password")+'</h2><input class="inp" type="password" autocomplete="new-password" minlength="12" required aria-label="New password" placeholder="At least 12 characters"><p class="small" role="status"></p><div class="actions"><button class="btn" type="submit">Save</button><button class="btn ghost" type="button">Cancel</button></div></form>';

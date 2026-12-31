@@ -1,8 +1,9 @@
-// Viridian Eclection Hub: the connections the hub page uses (Gmail, Google Calendar, Shopify).
+// Viridian Eclection Hub: the connections the hub page uses (Gmail, Google Calendar, Shopify, QuickBooks in qbo.ts).
 // The page sends {server, tool, input}; this answers in the same shape the hub already reads.
 // Keys live only in this project's secrets: GOOGLE_SA_KEY, SHOPIFY_CLIENT_ID, SHOPIFY_CLIENT_SECRET.
 // Optional secrets: GMAIL_USER (default support@viridianeclection.com), HUB_EXTRA_EMAILS (comma list allowed besides @viridianeclection.com).
 
+import { quickbooks, QboProblem } from "./qbo.ts";
 const SB_URL = Deno.env.get("SUPABASE_URL")!;
 const SB_ANON = Deno.env.get("SUPABASE_ANON_KEY")!;
 const DOMAIN = "viridianeclection.com";
@@ -214,6 +215,7 @@ Deno.serve(async req => {
     if (server === "Gmail") out = await gmail(tool, input || {});
     else if (server === "Google Calendar") out = await calendar(tool, input || {}, me);
     else if (server === "Shopify") out = await shopify(tool, input || {});
+    else if (server === "Intuit QuickBooks") { try { out = await quickbooks(tool, input || {}); } catch (e) { if (e instanceof QboProblem) throw new Problem(e.message, e.status); throw e; } }
     else throw new Problem((server || "That service") + " isn't connected to the hub yet.", 501);
     return json({ ok: true, result: out });
   } catch (e) {
