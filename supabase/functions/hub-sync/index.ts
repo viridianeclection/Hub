@@ -139,7 +139,7 @@ const cents = (n: number) => Math.round(n * 100) / 100;
 export const payoutLines = (t: string) => [...t.matchAll(/#([A-Z0-9]{8,12})\n([^\n]+)\n\$([\d,]+\.\d\d)/g)].map(m => ({ ref: m[1], retailer: m[2].trim(), amount: money(m[3]) }));
 async function syncFaire(days: number) {
   const from = "from:faire.com newer_than:" + days + "d ";
-  const [news, gone, paid] = await Promise.all([mails(from + 'subject:"New wholesale order"'), mails(from + 'subject:"Confirmed cancellation"'), mails(from + "subject:payout subject:deposited", true)]);
+  const [news, gone, paid] = await Promise.all([mails(from + 'subject:"New wholesale order"'), mails(from + 'subject:cancellation -subject:review'), mails(from + "subject:payout subject:deposited", true)]);
   const cur = await docs("payouts"), by = new Map([...cur].map(([id, d]) => [String(d.reference || "").replace(/^#/, ""), { id, d }]));
   const canceled = new Map<string, string>(); let added = 0, updated = 0;
   const change = async (ref: string, p: any) => { const x = by.get(ref)!; const c = diff(x.d, p); if (!Object.keys(c).length) return; await patch("payouts", x.id, { ...c, updatedAt: nowISO() }); Object.assign(x.d, c); updated++; };
@@ -150,8 +150,11 @@ async function syncFaire(days: number) {
     if (!x) { await add({ reference: s[2], retailer: s[1].trim(), orderTotal: total, orderDate: localDay(m.date), amount: 0, status: "upcoming", importedFrom: "Faire order email" }); continue; }
     const p: any = {}; if (!x.orderTotal && total) p.orderTotal = total; if (!x.retailer) p.retailer = s[1].trim(); if (!x.orderDate) p.orderDate = localDay(m.date); await change(s[2], p);
   }
-  for (const m of gone) { const s = /cancell?ation for Order #?([A-Z0-9]{6,})/i.exec(m.subject); if (!s) continue; canceled.set(s[1], m.date.toISOString());
-    const x = by.get(s[1])?.d; if (x && !x.date && x.status !== "reconciled") await change(s[1], { status: "canceled" }); }
+  // "Confirmed cancellation for Order X", "Order X cancellation confirmed", and Faire's follow-up when a retailer's request went through unanswered
+  // ("Update regarding order X cancellation request"). "Review the cancellation request" is only a request, so it's left out.
+  for (const m of gone) { const s = /Confirmed cancell?ation for Order #?([A-Z0-9]{6,})|Order #?([A-Z0-9]{6,}) cancell?ation confirmed|Update regarding order #?([A-Z0-9]{6,}) cancell?ation request/i.exec(m.subject); if (!s) continue;
+    const ref = (s[1] || s[2] || s[3]).toUpperCase(); canceled.set(ref, m.date.toISOString());
+    const x = by.get(ref)?.d; if (x && !x.date && x.status !== "reconciled") await change(ref, { status: "canceled" }); }
   for (const m of paid) {
     const dm = /Deposit Date:\s*([A-Za-z]+ \d{1,2}, \d{4})/.exec(m.text), date = dm ? new Date(dm[1] + " 12:00 UTC").toISOString().slice(0, 10) : localDay(m.date);
     for (const l of payoutLines(m.text)) { const x = by.get(l.ref)?.d;
