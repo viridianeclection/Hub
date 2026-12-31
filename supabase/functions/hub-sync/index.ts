@@ -61,7 +61,9 @@ async function syncOrders(canceled: Map<string, string>) {
   const cur = await docs("orders"); let added = 0, updated = 0; const delivered: string[] = [];
   for (const n of nodes) {
     const lines = n.lineItems?.nodes || [], num = String(n.name || "").replace(/^#/, ""), aid = String(n.id).split("/").pop()!, id = "s-" + aid;
-    const gone = n.cancelledAt || (n.sourceName === "faire" && canceled.get(num)) || null;
+    const was = cur.get(id);
+    // Once canceled, an order stays canceled: Shopify can't un-cancel, Faire's email ages out of the search window, and a cancel marked in the Hub must stick.
+    const gone = n.cancelledAt || (n.sourceName === "faire" && canceled.get(num)) || (was?.canceled ? (was.canceledAt || nowISO()) : null);
     const d: any = { src: "shopify", adminId: aid, number: num, date: n.createdAt, channelKey: n.sourceName || "other", channel: CHANNELS[n.sourceName] || n.app?.name || "Shopify",
       financial: n.displayFinancialStatus || "", fulfillment: n.displayFulfillmentStatus || "", canceled: !!gone, canceledAt: gone, total: amt(n.totalPriceSet),
       customer: n.customer?.displayName || "", city: n.shippingAddress?.city || "", state: n.shippingAddress?.provinceCode || "", billState: n.billingAddress?.provinceCode || "",
@@ -69,7 +71,6 @@ async function syncOrders(canceled: Map<string, string>) {
       items: lines.map((l: any) => l.title + (l.quantity > 1 ? " ×" + l.quantity : "")),
       lines: lines.map((l: any) => ({ title: l.title || "", qty: +l.quantity || 1, amt: amt(l.discountedTotalSet), pid: l.product ? String(l.product.id).split("/").pop() : "", ptype: l.product?.productType || "" })),
       qty: lines.filter((l: any) => !/freight|shipping|packing|crating/i.test(l.title || "")).reduce((a: number, l: any) => a + (+l.quantity || 1), 0), ship: shipment(n) };
-    const was = cur.get(id);
     if (!was) { await insert("orders", id, { ...d, syncedAt: nowISO() }); added++; }
     else { const p = diff(was, d); if (Object.keys(p).length) { await patch("orders", id, { ...p, syncedAt: nowISO() }); updated++; } }
     if (d.ship?.status === "DELIVERED" && was?.ship?.status !== "DELIVERED") delivered.push(num);

@@ -212,3 +212,19 @@
   sb.auth.onAuthStateChange((ev) => { if (ev === "SIGNED_OUT" && me) location.reload(); });
   sb.auth.getSession().then(({ data }) => data.session ? open() : form());
 })();
+
+/* Newer Hub available: checks every 3 minutes. A tab in the background reloads itself;
+   an open tab shows a bar with Reload, so nobody keeps working on yesterday's version. */
+(function () {
+  let base = null, shown = false;
+  const stamp = async () => { try { const r = await fetch("app.enc?h=" + Date.now(), { method: "HEAD", cache: "no-store" }); return r.ok ? (r.headers.get("last-modified") || r.headers.get("etag")) : null; } catch (e) { return null; } };
+  const bar = () => { if (shown) return; shown = true; const d = document.createElement("div");
+    d.setAttribute("role", "status");
+    d.style.cssText = "position:fixed;left:50%;bottom:22px;transform:translateX(-50%);z-index:99999;display:flex;align-items:center;gap:14px;padding:12px 14px 12px 18px;border-radius:12px;background:#1B3D32;color:#fff;font:500 14px/1.3 Jost,system-ui,sans-serif;box-shadow:0 10px 30px rgba(16,38,33,.28)";
+    const t = document.createElement("span"); t.textContent = "The Hub has been updated.";
+    const b = document.createElement("button"); b.textContent = "Reload"; b.style.cssText = "border:0;border-radius:8px;padding:8px 14px;background:#fff;color:#1B3D32;font:600 13px Jost,system-ui,sans-serif;letter-spacing:.06em;text-transform:uppercase;cursor:pointer";
+    b.onclick = () => location.reload(); d.append(t, b); document.body.append(d); };
+  const check = async () => { const v = await stamp(); if (!v) return; if (!base) { base = v; return; } if (v === base) return; if (document.hidden) location.reload(); else bar(); };
+  setTimeout(check, 4000); setInterval(check, 180000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) check(); });
+})();
