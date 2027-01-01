@@ -71,6 +71,7 @@
   table.mcards>tbody>tr>td:empty{display:none}
   table.mcards>tbody>tr>td[data-l]:not(:first-child)::before{content:attr(data-l);display:block;font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted);margin-bottom:1px}
   body .sect-h{flex-wrap:wrap}body .sect-h>*{min-width:0;max-width:100%}body .sect-h .actions .btn,body .sect-h>.btn{white-space:normal}
+  body .main .btn{white-space:normal;max-width:100%}body .head .btn{white-space:nowrap}
   body .mo-tbl{display:block;max-width:100%;overflow-x:auto}
   body .modal,body .drawer{width:100%;height:100dvh}
   /* iPhones zoom the page in when a field's text is under 16px */
